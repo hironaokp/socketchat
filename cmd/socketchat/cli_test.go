@@ -9,7 +9,7 @@ import (
 	"socketchat"
 )
 
-func TestShell(t *testing.T) {
+func TestDebugShell(t *testing.T) {
 	store, err := socketchat.OpenStorage(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -18,7 +18,7 @@ func TestShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	s := shell{store: store, out: &out, manager: socketchat.NewConnectionManager(store, socketchat.ConnectionConfig{})}
+	s := shell{debug: true, store: store, out: &out, manager: socketchat.NewConnectionManager(store, socketchat.ConnectionConfig{})}
 	input := "bad\nhelp\npush\npush hello world\npull\nstatus\nlog\nexit\npush ignored\n"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -37,5 +37,46 @@ func TestShell(t *testing.T) {
 	out.Reset()
 	if err := s.loop(ctx, strings.NewReader("")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChatShell(t *testing.T) {
+	store, err := socketchat.OpenStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	s := shell{store: store, out: &out, manager: socketchat.NewConnectionManager(store, socketchat.ConnectionConfig{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	input := "Hello there!\n\npull\nexit\n//help\n/help\n/status\n/unknown\n/log\n/exit\nignored\n"
+	if err := s.loop(ctx, strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := store.Outgoing.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Hello there!", "pull", "exit", "/help"}
+	if len(msgs) != len(want) {
+		t.Fatal(msgs)
+	}
+	for i, m := range msgs {
+		if string(m.Payload) != want[i] {
+			t.Errorf("unexpected message %q", m.Payload)
+		}
+	}
+	got := out.String()
+	if strings.Count(got, "You: Hello there!") != 2 || strings.Contains(got, "#1") {
+		t.Fatal(got)
+	}
+	for _, part := range []string{"saved locally", "/log", "[chat] disconnected", "unknown command"} {
+		if !strings.Contains(got, part) {
+			t.Errorf("missing %q in %s", part, got)
+		}
+	}
+	incoming := s.formatMessage("in", socketchat.Packet{Payload: []byte("hello\x1b\n")})
+	if !strings.Contains(incoming, "Peer: hello") || strings.ContainsAny(incoming, "\x1b\n") {
+		t.Fatal(incoming)
 	}
 }

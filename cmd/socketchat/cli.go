@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"socketchat"
 )
@@ -25,6 +26,7 @@ help            List commands
 exit            Quit`
 
 type shell struct {
+	debug   bool
 	store   *socketchat.Storage
 	manager *socketchat.ConnectionManager
 	out     io.Writer
@@ -39,7 +41,21 @@ func state(connected bool) string {
 	return "disconnected"
 }
 
-func formatMessage(direction string, p socketchat.Packet) string {
+func (s *shell) formatMessage(direction string, p socketchat.Packet) string {
+	if !s.debug {
+		who := "Peer"
+		if direction == "out" {
+			who = "You"
+		}
+		// Keep control characters from rewriting the terminal.
+		text := strings.Map(func(r rune) rune {
+			if !unicode.IsPrint(r) && r != '\u200d' {
+				return '�'
+			}
+			return r
+		}, string(p.Payload))
+		return fmt.Sprintf("%s %s: %s", time.UnixMilli(p.Timestamp).Format("15:04"), who, text)
+	}
 	return fmt.Sprintf("[%s] %s #%d %q", direction, time.UnixMilli(p.Timestamp).Format("2006-01-02 15:04:05.000"), p.Sequence, string(p.Payload))
 }
 
@@ -94,7 +110,7 @@ func (s *shell) loop(ctx context.Context, in io.Reader) error {
 			return scanner.Err()
 		}
 		line = strings.TrimSpace(line)
-		if line == "exit" {
+		if (s.debug && line == "exit") || (!s.debug && line == "/exit") {
 			return nil
 		}
 		if err := s.command(line); err != nil {
@@ -104,6 +120,30 @@ func (s *shell) loop(ctx context.Context, in io.Reader) error {
 }
 
 func (s *shell) command(line string) error {
+	if !s.debug {
+		switch {
+		case line == "":
+			return nil
+		case line == "/help":
+			s.notify("Press Enter to send. Use // to start a message with /.\n/log     Show history\n/status  Show connection state\n/exit    Quit")
+			return nil
+		case line == "/status":
+			s.notify("[chat] " + state(s.manager.Connected()))
+			return nil
+		case line == "/log":
+			return s.history()
+		case strings.HasPrefix(line, "//"):
+			return s.send(line[1:])
+		case strings.HasPrefix(line, "/"):
+			return errors.New("unknown command — type /help")
+		default:
+			return s.send(line)
+		}
+	}
+	return s.debugCommand(line)
+}
+
+func (s *shell) debugCommand(line string) error {
 	switch line {
 	case "":
 		return nil
@@ -136,16 +176,20 @@ func (s *shell) command(line string) error {
 		if !ok {
 			return errors.New("unknown command — type help")
 		}
-		msg, sent, err := s.manager.PushMessage([]byte(strings.TrimSpace(text)))
-		if msg.Sequence != 0 {
-			s.notify(formatMessage("out", msg))
-			if !sent {
-				s.notify("[chat] saved locally, disconnected. Will sync on reconnect.")
-			}
-		}
-		return err
+		return s.send(strings.TrimSpace(text))
 	}
 	return nil
+}
+
+func (s *shell) send(text string) error {
+	msg, sent, err := s.manager.PushMessage([]byte(text))
+	if msg.Sequence != 0 {
+		s.notify(s.formatMessage("out", msg))
+		if !sent {
+			s.notify("[chat] saved locally, disconnected. Will sync on reconnect.")
+		}
+	}
+	return err
 }
 
 func (s *shell) history() error {
@@ -173,7 +217,7 @@ func (s *shell) history() error {
 		s.notify("[chat] no messages")
 	}
 	for _, e := range entries {
-		s.notify(formatMessage(e.direction, e.packet))
+		s.notify(s.formatMessage(e.direction, e.packet))
 	}
 	return nil
 }
